@@ -8,17 +8,15 @@
 import Foundation
 import SwiftUI
 
-/// @VideoState defines which “phase” the slot is in.
-/// @Empty → placeholder plate, @Uploading → spinner, @Ready → finished.
+
 
 enum VideoState{
     case empty
     case uploading //To make in Feature 4
-    case ready(thumbnail: Image?)//optional thumbnail support
+    case ready(cgImage: CGImage?)//data not a view
 }
 
-/// @VideoSlot is a fixed 16:9 card that never resizes.
-/// Keeps layout stable even if no video is chosen.
+
 struct VideoSlot: View {
     let state: VideoState
     
@@ -28,11 +26,11 @@ struct VideoSlot: View {
                 .fill(Color.secondary.opacity(0.1))
             switch state {
             case .empty:
-                Color(.systemGray6).opacity(0.2)
+                placeholder
             case .uploading:
                 Color(.systemGray6).opacity(0.2)
-            case .ready(thumbnail: let image):
-                image
+            case .ready(let cg):
+                readyPlate(cgImage: cg)
             }
         }
         .overlay(
@@ -42,4 +40,77 @@ struct VideoSlot: View {
         )
         .aspectRatio(16/9, contentMode: .fit)
     }
-}
+    // MARK: Subviews
+
+        private var placeholder: some View {
+            VStack(spacing: 6) {
+                Image(systemName: "video")
+                    .font(.system(size: 28, weight: .regular))
+                    .foregroundStyle(.secondary)
+                Text("No video selected")
+                    .foregroundStyle(.secondary)
+                    .font(.footnote)
+            }
+            .accessibilityLabel("Video area. No video selected.")
+        }
+
+        private var uploadingPlate: some View {
+            VStack(spacing: 8) {
+                ProgressView()
+                Text("Uploading…")
+                    .font(.footnote)
+            }
+            .padding(.horizontal)
+            .accessibilityLabel("Uploading video")
+            .accessibilityHint("Please wait")
+        }
+
+        private func readyPlate(cgImage: CGImage?) -> some View {
+            Group {
+                if let cg = cgImage {
+                    Image(decorative: cg, scale: 1.0)
+                        .resizable()
+                        .scaledToFill()
+                        .clipped()
+                } else {
+                    VStack(spacing: 6) {
+                        Image(systemName: "checkmark.circle")
+                            .font(.system(size: 28, weight: .regular))
+                        Text("Upload complete")
+                            .font(.footnote)
+                    }
+                }
+            }
+            .accessibilityLabel("Video ready")
+        }
+    }
+
+    // MARK: - Demo usage (you can delete after wiring later)
+    struct VideoSlotDemo: View {
+        @State private var state: VideoState = .empty
+
+        var body: some View {
+            VStack(spacing: 16) {
+                // The slot: always the same size. No layout jitter.
+                VideoSlot(state: state)
+
+                // Demo controls
+                HStack {
+                    Button("Empty") { state = .empty }
+                    Button("Uploading") { state = .uploading }
+                    Button("Ready") { state = .ready(cgImage: nil) }
+                }
+                .buttonStyle(.bordered)
+
+                Text("This text won't jump around thanks to the fixed aspect ratio.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            .padding()
+            .navigationTitle("Video Slot Demo")
+        }
+    }
+
+    #Preview {
+        NavigationStack { VideoSlotDemo() }
+    }
