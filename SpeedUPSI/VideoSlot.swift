@@ -28,7 +28,7 @@ struct VideoSlot: View {
             case .empty:
                 placeholder
             case .uploading:
-                Color(.systemGray6).opacity(0.2)
+                uploadingPlate
             case .ready(let cg):
                 readyPlate(cgImage: cg)
             }
@@ -85,13 +85,12 @@ struct VideoSlot: View {
         }
     }
 
-    // MARK: - Demo usage (you can delete after wiring later)
+    // MARK: - Demo usage ( can delete after wiring later)
     struct VideoSlotDemo: View {
         @State private var state: VideoState = .empty
 
         var body: some View {
             VStack(spacing: 16) {
-                // The slot: always the same size. No layout jitter.
                 VideoSlot(state: state)
 
                 // Demo controls
