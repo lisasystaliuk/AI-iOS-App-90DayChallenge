@@ -10,10 +10,10 @@ import SwiftUI
 
 
 
-enum VideoState{
+enum VideoState {
     case empty
-    case uploading //To make in Feature 4
-    case ready(cgImage: CGImage?)//data not a view
+    case uploading(progress: Double?) // nil = indeterminate spinner, 0-1 = progress bar
+    case ready(cgImage: CGImage?)
 }
 
 
@@ -27,8 +27,8 @@ struct VideoSlot: View {
             switch state {
             case .empty:
                 placeholder
-            case .uploading:
-                uploadingPlate
+            case .uploading(let progress):
+                uploadingPlate(progress: progress)
             case .ready(let cg):
                 readyPlate(cgImage: cg)
             }
@@ -54,14 +54,25 @@ struct VideoSlot: View {
             .accessibilityLabel("Video area. No video selected.")
         }
 
-        private var uploadingPlate: some View {
+        private func uploadingPlate(progress: Double?) -> some View {
             VStack(spacing: 8) {
-                ProgressView()
-                Text("Uploading…")
-                    .font(.footnote)
+                if let progress {
+                    // Determinate — shows how far along the transfer is
+                    ProgressView(value: progress, total: 1)
+                        .progressViewStyle(.linear)
+                        .frame(width: 150)
+                    Text("Loading… \(Int(progress * 100))%")
+                        .font(.footnote)
+                        .monospacedDigit()
+                } else {
+                    // Indeterminate — spinning wheel when we can't measure progress
+                    ProgressView()
+                    Text("Loading…")
+                        .font(.footnote)
+                }
             }
             .padding(.horizontal)
-            .accessibilityLabel("Uploading video")
+            .accessibilityLabel("Loading video")
             .accessibilityHint("Please wait")
         }
 
@@ -96,7 +107,7 @@ struct VideoSlot: View {
                 // Demo controls
                 HStack {
                     Button("Empty") { state = .empty }
-                    Button("Uploading") { state = .uploading }
+                    Button("Uploading") { state = .uploading(progress: 0.5) }
                     Button("Ready") { state = .ready(cgImage: nil) }
                 }
                 .buttonStyle(.bordered)

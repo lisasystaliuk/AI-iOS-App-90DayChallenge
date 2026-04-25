@@ -7,14 +7,45 @@
 
 import SwiftUI
 import PhotosUI
-import FileProviderUI
 import AVKit
 import Photos
+import UniformTypeIdentifiers
 
+// MARK: - TransferableVideo
+struct TransferableVideo: Transferable {
+    let url: URL
+
+    static var transferRepresentation: some TransferRepresentation {
+        FileRepresentation(contentType: .movie) { video in
+            SentTransferredFile(video.url)
+        } importing: { received in
+            let destination = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension("mov")
+            try FileManager.default.copyItem(at: received.file, to: destination)
+            return TransferableVideo(url: destination)
+        }
+    }
+}
 
 // MARK: - Helpers
 
-/// Formats a speed float for display: strips trailing zeros (e.g. 1.00 → "1", 0.50 → "0.5")
+#if DEBUG
+func printMemory(_ label: String) {
+    var info = mach_task_basic_info()
+    var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
+    let result = withUnsafeMutablePointer(to: &info) {
+        $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+            task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), $0, &count)
+        }
+    }
+    if result == KERN_SUCCESS {
+        let mb = Double(info.resident_size) / 1_048_576
+        print("📊 [\(label)] Memory: \(String(format: "%.1f", mb)) MB")
+    }
+}
+#endif
+
 func cleanSpeedLabel(_ f: Float) -> String {
     let s = String(format: "%.2f", f)
     return s
@@ -22,404 +53,477 @@ func cleanSpeedLabel(_ f: Float) -> String {
         .replacingOccurrences(of: #"\.$"#, with: "", options: .regularExpression)
 }
 
-// MARK: - RadioGrid (speed presets)
-struct RadioGrid: View {
-    let presets: [Float]
-    @Binding var selection: Float
-
-    var body: some View {
-        let cols = [GridItem(.adaptive(minimum: 64), spacing: 8)]
-        LazyVGrid(columns: cols, spacing: 8) {
-            ForEach(presets, id: \.self) { v in
-                Button {
-                    selection = v
-                } label: {
-                    Text("\(cleanSpeedLabel(v))×")
-                        .font(.callout).monospacedDigit()
-                        .frame(maxWidth: .infinity, minHeight: 36)
-                        .background(selection == v
-                            ? Color.accentColor.opacity(0.15)
-                            : Color.secondary.opacity(0.08)
-                        )
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 8)
-                                .stroke(selection == v ? Color.accentColor : Color.secondary.opacity(0.3), lineWidth: 1)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                }
-            }
-        }
-    }
-}
-
-// MARK: - VideoView (plain AVPlayer, natural voice)
+// MARK: - VideoView
 struct VideoView: View {
     @Binding var playbackSpeed: Float
     @State private var queueplayer: AVQueuePlayer?
     @State private var looper: AVPlayerLooper?
-    
-    let playerItem: AVPlayerItem // <- streaming input
+
+    let playerItem: AVPlayerItem
 
     var body: some View {
         VideoPlayer(player: queueplayer)
-            .padding()
-            .cornerRadius(30)
-            .frame(height:300)
+            .clipShape(RoundedRectangle(cornerRadius: 16))
+            .padding(.horizontal)
+            .padding(.vertical)
+            // Adapts to screen size — uses aspect ratio instead of fixed height
+            .aspectRatio(16/9, contentMode: .fit)
             .task {
                 if queueplayer == nil {
-                    //let asset = AVURLAsset(url: videoURL)
-                    //let item = AVPlayerItem(asset: asset)
                     let player = AVQueuePlayer()
                     let looper = AVPlayerLooper(player: player, templateItem: playerItem)
-                    
                     queueplayer = player
                     self.looper = looper
-                    
-//                    DxispatchQueue.main.async {
-                        player.play()
-                        player.rate = playbackSpeed
-//                    }
+                    player.play()
+                    player.rate = playbackSpeed
                 }
             }
-            .onChange(of: playbackSpeed, initial: false) { old, new in
-                    queueplayer?.rate = new
-                    print("Playback speed changed to: \(playbackSpeed)x")
+            .onChange(of: playbackSpeed, initial: false) { _, new in
+                queueplayer?.rate = new
+            }
+            .onDisappear {
+                queueplayer?.pause()
+                queueplayer?.removeAllItems()
             }
     }
 }
-struct ElapsedLabel: View {
-    let start: Date? //set when uploading begins; nil = show 0.00
-    var body: some View {
-        TimelineView(.periodic(from: .now, by: 0.05)) { timeline in
-            let elapsed = max(0, (start.map {timeline.date.timeIntervalSince($0) } ?? 0))
-            Text("Uploading Video ... Time Elapsed: \(String(format: "%.2f", elapsed)) seconds")
-                .font(.caption)
-                .contentTransition(.opacity)
-        }
-    }
-}
-struct ContentView: View {
-    
-    
-    @State private var selectedSpeed: Float = 1.0
-    @State private var actualSpeed: Float = 1.0
-    
-    @State private var isPickerPresented = false //track if picker is shown
-    @State private var isLoadingPicker = false
 
-    
+// MARK: - ContentView
+struct ContentView: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    @State private var selectedSpeed: Float = 1.0
+
+    @State private var isPickerPresented = false
+    @State private var isLoadingPicker = false
     @State private var selectedVideoItem: PhotosPickerItem? = nil
     @State private var isConverting: Bool = false
-    
-    @State private var exportStatus: String? = nil
-    @State private var savedVideoURL: URL? = nil
-    
+
     @State private var progress = 0.0
-    
-    //Drives the visual state of the slot (Empty → Uploading → Ready).
+
     @State private var videoState: VideoState = .empty
-    
-    //STREAMING STATE: we keep the current AVPlayerItem and the Photos asset id
+
     @State private var playerItem: AVPlayerItem? = nil
     @State private var selectedAssetID: String? = nil
-    
-    //Placeholder Thumbnail
-    @State private var placeholderImage: Image? = nil
-    
-    let speedPresets: [Float] = [0.25,0.5,0.75,1.0,1.25,1.5,1.75,2.0,3.0,4.0,8.0,10.0]
+    @State private var savedVideoURL: URL? = nil
 
-    
-    
+    @State private var progressObservation: NSKeyValueObservation? = nil
+
+    // Alert state
+    @State private var showAlert = false
+    @State private var alertTitle = ""
+    @State private var alertMessage = ""
+
+    // Long video warning
+    @State private var showLongVideoWarning = false
+    @State private var videoDurationSeconds: Double = 0
+
     var body: some View {
         NavigationStack {
-            VStack {
-                Image(systemName: "figure.run")
-                    .imageScale(.large)
-                    .foregroundStyle(.tint)
-                
-                Text("Select Video:")
-                
+            VStack(spacing: 16) {
+                Spacer()
+                // MARK: - Video Area
                 if let item = playerItem {
-                    VideoView(playbackSpeed: $actualSpeed, playerItem: item)
-                        .id(ObjectIdentifier(item))  // ← ensures a fresh player per selection
+                    VideoView(playbackSpeed: $selectedSpeed, playerItem: item)
+                        .id(ObjectIdentifier(item))
+                } else {
+                    emptyStateView
                 }
-                else {
-                    
-                    Text("Unable to display the video")
-                    VideoSlot(state: videoState)
-                        .padding(.horizontal)
-                        .onAppear() {
-                            print("📍SpeedUpView appeared")
-                        }
-                }
-                Button{
-            
-                    Task {
-                        await chooseVideo()
-                    }
-                } label: {
-                    HStack(spacing: 8) {
-                        if isLoadingPicker {
-                            ProgressView()
-                            Text("Opening Library")
-                        }
-                        else {
-                            Text("Choose Video")
-                        }
-                    }
-                }
-                .buttonStyle(.bordered)
-                .disabled(isLoadingPicker || isPickerPresented)
-                .padding()
-                // MARK: - Unified Speed Controls
 
-                VStack(spacing: 12) {
-                    RadioGrid(presets: speedPresets, selection: $selectedSpeed)
-                    let binding = $selectedSpeed
-                    Slider(value: binding, in: 0.25...10.0, step: 0.05) {
-                        Text("Speed")
-                    } minimumValueLabel: {
-                        Text("0.25×")
-                    } maximumValueLabel: {
-                        Text("10×")
-                    }
+                // MARK: - Speed Controls
+                if playerItem != nil {
+                    SpeedPicker(speed: $selectedSpeed)
+                        .padding(.horizontal)
                 }
-                .padding(.horizontal)
-                .onChange(of: selectedSpeed, initial: false) {old, new in
-                    actualSpeed = new
-                }
-                    
-                // MARK: - Export Button (unified: uses selectedSpeed)
-                Button {
-                    //switch statement
-                    guard let assetID = selectedAssetID else { return }
-                    isConverting = true
-                    Task {
-                        do {
-                            // Get an AVAsset for export (streams/reads via Photos, network allowed)
-                            if let avAsset = await fetchAVAsset(forLocalIdentifier: assetID) {
-                                let exportedURL = try await exportResizedVideo(from: avAsset, speedMultiplier: selectedSpeed)
-                                
-                                let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
-                                guard status == .authorized || status == .limited else
-                                {
-                                    exportStatus = "Permission denied to access Photos."
-                                    isConverting = false
-                                    return
-                                }
-                                try await PHPhotoLibrary.shared().performChanges({
-                                    PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: exportedURL)
-                                })
-                                    exportStatus = "Video saved to Photos."
-                                    isConverting = false
-                            } else {
-                                exportStatus = "❌ Could not fetch AVAsset for export."
-                                isConverting = false
-                            }
-                        } catch {
-                            print("Export failed:", error.localizedDescription)
-                            exportStatus = "❌ Export failed."
-                            isConverting = false
-                        }
+
+                // MARK: - Export Progress
+                if isConverting {
+                    VStack(spacing: 6) {
+                        ProgressView(value: progress, total: 1)
+                            .progressViewStyle(.linear)
+                        Text("Exporting… \(Int(progress * 100))%")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .monospacedDigit()
                     }
-                } label: {
-                    HStack(spacing: 8) {
-                        if isConverting {
-                            ProgressView(value: progress, total: 1)
-                                .progressViewStyle(.linear)
-                                .animation(.easeInOut, value: progress)
-                                .padding()
-                        } else {
-                            Text("Save Sped-Up Video")
-                                .bold()
-                                .foregroundColor(.white)
-                        }
-                    }
-                    .frame(height: 50)
-                    .frame(maxWidth: .infinity)
+                    .padding(.horizontal)
                 }
-                .disabled(isConverting || playerItem == nil)
-                .buttonStyle(.borderedProminent)
-                .controlSize(.extraLarge)
-                .padding(.horizontal)
-                
-                
+
+                Spacer()
             }
-            .padding()
+            .padding(.top, -22        )
+            .navigationTitle("SpeedUp")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                // Top-right: Save button (convention for primary action)
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    if isConverting {
+                        ProgressView()
+                    } else {
+                        Button {
+                            startExport()
+                        } label: {
+                            Label("Save", systemImage: "square.and.arrow.down")
+                        }
+                        .disabled(playerItem == nil)
+                    }
+                }
+
+                // Top-right: Change video (only when a video is loaded)
+                if playerItem != nil {
+                    ToolbarItem(placement: .navigationBarTrailing) {
+                        Button {
+                            Task { await chooseVideo() }
+                        } label: {
+                            Image(systemName: "photo.on.rectangle.angled")
+                        }
+                        .disabled(isLoadingPicker || isPickerPresented)
+                    }
+                }
+            }
         }
         .photosPicker(isPresented: $isPickerPresented, selection: $selectedVideoItem, matching: .videos)
-        .onChange(of: selectedVideoItem, initial: false) {_, new in
-            print("🧩 onChange(selectedVideoItem) started")
-            
-            guard let item = new else {
-                print("❌ No item")
-                return
-            }
-            // Set BEFORE the Task — so SwiftUI renders the spinner
-            // before any async work begins
-            self.videoState = .uploading
+        .onChange(of: selectedVideoItem, initial: false) { _, new in
+            guard let item = new else { return }
+
+            self.playerItem = nil
+            self.selectedAssetID = nil
+            self.savedVideoURL = nil
+            self.videoState = .uploading(progress: nil)
+
             Task {
-                // Try the identifier first (for library videos)
                 if let id = item.itemIdentifier {
-                    print("✅ Has itemIdentifier:", id)
                     await loadStreamingPlayerItem(forLocalIdentifier: id)
+                } else {
+                    await loadVideoFromFile(item: item)
                 }
-                // If no identifier, load data and use temp file
-                else {
-                    print("⚠️ No itemIdentifier - using temp file approach")
-                        do {
-                            print("📥 Starting to load transferable...")
-                            //can mappedobject
-                            if let data = try await item.loadTransferable(type: Data.self) {
-                                print("✅ Got data, size:", data.count)
-                                
-                                let tempURL = FileManager.default.temporaryDirectory
-                                    .appendingPathComponent(UUID().uuidString)
-                                    .appendingPathExtension("mov")
-                                
-                                try data.write(to: tempURL)
-                                print("✅ Saved to:", tempURL.lastPathComponent)
-                                
-                                await MainActor.run {
-                                    let asset = AVURLAsset(url: tempURL)
-                                    let item = AVPlayerItem(asset: asset)
-                                    print("🎬 AVPlayerItem created, status:", item.status.rawValue)
-                                    self.playerItem = item
-                                    self.videoState = .ready(cgImage: nil)
-                                    print("✅ playerItem assigned to self")
-                                }
-                            } else {
-                                print("❌ loadTransferable returned nil!")
-                            }
-                        } catch {
-                            print("❌ Error loading video:", error.localizedDescription)
-                            print("❌ Full error:", error)
+            }
+        }
+        .alert(alertTitle, isPresented: $showAlert) {
+            Button("OK", role: .cancel) { }
+        } message: {
+            Text(alertMessage)
+        }
+        .alert("Long Video", isPresented: $showLongVideoWarning) {
+            Button("Export Anyway") { Task { await exportVideo() } }
+            Button("Cancel", role: .cancel) { }
+        } message: {
+            let minutes = Int(videoDurationSeconds / 60)
+            Text("This video is \(minutes) minutes long. Export may take a while.")
+        }
+    }
+
+    // MARK: - Empty State
+
+    private var emptyStateView: some View {
+        VStack(spacing: 16) {
+            Spacer()
+
+            // Loading state — show spinner inside the empty area
+            switch videoState {
+            case .uploading(let progress):
+                if let progress {
+                    ProgressView(value: progress, total: 1)
+                        .progressViewStyle(.linear)
+                        .frame(width: 150)
+                    Text("Loading… \(Int(progress * 100))%")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                } else {
+                    ProgressView()
+                    Text("Loading…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            default:
+                // Empty state — icon + message + button
+                Image(systemName: "video.badge.plus")
+                    .font(.system(size: 48))
+                    .foregroundStyle(.secondary)
+
+                Text("Choose a video to get started")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+
+                Button {
+                    Task { await chooseVideo() }
+                } label: {
+                    Label("Choose Video", systemImage: "photo.on.rectangle.angled")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .disabled(isLoadingPicker || isPickerPresented)
+            }
+
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .aspectRatio(16/9, contentMode: .fit)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 16))
+        .padding(.horizontal)
+    }
+
+    // MARK: - Video Loading
+
+    @MainActor
+    func loadStreamingPlayerItem(forLocalIdentifier id: String) async {
+        if let item = await fetchPlayerItem(forLocalIdentifier: id) {
+            self.playerItem = item
+            self.selectedAssetID = id
+            let cg = await fetchThumbnailCGImage(forLocalIdentifier: id)
+            self.videoState = .ready(cgImage: cg)
+            await checkVideoDuration()
+        } else {
+            self.videoState = .empty
+            showError("Could not load video from Photos library.")
+        }
+    }
+
+    @MainActor
+    func loadVideoFromFile(item: PhotosPickerItem) async {
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            let progress = item.loadTransferable(type: TransferableVideo.self) { result in
+                Task { @MainActor in
+                    switch result {
+                    case .success(let video):
+                        if let video {
+                            let asset = AVURLAsset(url: video.url)
+                            let playerItem = AVPlayerItem(asset: asset)
+                            self.playerItem = playerItem
+                            self.savedVideoURL = video.url
+                            self.videoState = .ready(cgImage: nil)
+                            await self.checkVideoDuration()
+                        } else {
+                            self.videoState = .empty
+                            self.showError("Could not load the selected video.")
                         }
+                    case .failure(let error):
+                        self.videoState = .empty
+                        self.showError("Failed to load video: \(error.localizedDescription)")
+                    }
+                    cont.resume()
+                }
+            }
+
+            self.progressObservation = progress.observe(\.fractionCompleted, options: [.new]) { progress, _ in
+                Task { @MainActor in
+                    self.videoState = .uploading(progress: progress.fractionCompleted)
                 }
             }
         }
     }
-    
-    // MARK: - Streaming loaders (Photos/iCloud)
 
-     @MainActor
-     func loadStreamingPlayerItem(forLocalIdentifier id: String) async {
-         print("🧪 loadStreamingPlayerItem START id:", id)
-         
-         print("📞 About to call fetchPlayerItem...")
-         if let item = await fetchPlayerItem(forLocalIdentifier: id) {
-             print("✅ created AVPlayerItem:", String(describing: item))
-             print("✅ Setting self.playerItem now...")
-             self.playerItem = item
-             print("✅ self.playerItem is now nil?", self.playerItem == nil)
-             self.selectedAssetID = id
-             let cg = await fetchThumbnailCGImage(forLocalIdentifier: id)
-             self.videoState = .ready(cgImage: cg)
-             print("✅ videoState set to ready")
-         } else {
-             print("❌ Failed to obtain AVPlayerItem for id \(id)")
-             self.videoState = .empty
-         }
-     }
+    // Check if video is longer than 5 minutes and store duration
+    @MainActor
+    func checkVideoDuration() async {
+        let asset: AVAsset?
+        if let assetID = selectedAssetID {
+            asset = await fetchAVAsset(forLocalIdentifier: assetID)
+        } else if let url = savedVideoURL {
+            asset = AVURLAsset(url: url)
+        } else {
+            return
+        }
 
-     func fetchPlayerItem(forLocalIdentifier id: String) async -> AVPlayerItem? {
-         
-         await withCheckedContinuation { (cont: CheckedContinuation<AVPlayerItem?, Never>) in
-             let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
-             guard let asset = fetch.firstObject else {
-                 cont.resume(returning: nil); return
-             }
-             let opts = PHVideoRequestOptions()
-             opts.deliveryMode = .automatic
-             opts.isNetworkAccessAllowed = true // stream from iCloud if needed
-             PHImageManager.default().requestPlayerItem(forVideo: asset, options: opts) { item, _ in
-                 cont.resume(returning: item)
-             }
-         }
-     }
+        if let asset {
+            let duration = try? await asset.load(.duration)
+            if let duration {
+                videoDurationSeconds = CMTimeGetSeconds(duration)
+            }
+        }
+    }
 
-     func fetchAVAsset(forLocalIdentifier id: String) async -> AVAsset? {
-         await withCheckedContinuation { (cont: CheckedContinuation<AVAsset?, Never>) in
-             let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
-             guard let asset = fetch.firstObject else {
-                 cont.resume(returning: nil); return
-             }
-             let opts = PHVideoRequestOptions()
-             opts.deliveryMode = .automatic
-             opts.isNetworkAccessAllowed = true
-             PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, _ in
-                 cont.resume(returning: avAsset)
-             }
-         }
-     }
+    // MARK: - Export
+
+    @MainActor
+    func startExport() {
+        // Show warning for videos longer than 5 minutes
+        if videoDurationSeconds > 300 {
+            showLongVideoWarning = true
+        } else {
+            Task { await exportVideo() }
+        }
+    }
+
+    @MainActor
+    func exportVideo() async {
+        let avAsset: AVAsset?
+        if let assetID = selectedAssetID {
+            avAsset = await fetchAVAsset(forLocalIdentifier: assetID)
+        } else if let url = savedVideoURL {
+            avAsset = AVURLAsset(url: url)
+        } else {
+            return
+        }
+
+        guard let asset = avAsset else {
+            showError("Could not access video for export.")
+            return
+        }
+
+        isConverting = true
+        progress = 0
+
+        do {
+            let exportedURL = try await exportResizedVideo(from: asset, speedMultiplier: selectedSpeed)
+
+            let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
+            guard status == .authorized || status == .limited else {
+                showError("Permission denied to save to Photos.")
+                isConverting = false
+                return
+            }
+
+            try await PHPhotoLibrary.shared().performChanges {
+                PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: exportedURL)
+            }
+
+            isConverting = false
+            try? FileManager.default.removeItem(at: exportedURL)
+
+            alertTitle = "Success"
+            alertMessage = "Video saved to Photos!"
+            showAlert = true
+
+        } catch {
+            isConverting = false
+            showError("Export failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Export Engine (video + audio)
+
+    func exportResizedVideo(from asset: AVAsset, speedMultiplier: Float) async throws -> URL {
+        let composition = AVMutableComposition()
+
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        guard let videoTrack = videoTracks.first,
+              let compositionVideoTrack = composition.addMutableTrack(
+                  withMediaType: .video,
+                  preferredTrackID: kCMPersistentTrackID_Invalid
+              )
+        else {
+            throw NSError(domain: "Export", code: -1,
+                          userInfo: [NSLocalizedDescriptionKey: "No video track found"])
+        }
+
+        let duration = try await asset.load(.duration)
+        let timeRange = CMTimeRange(start: .zero, duration: duration)
+        try compositionVideoTrack.insertTimeRange(timeRange, of: videoTrack, at: .zero)
+
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        if let audioTrack = audioTracks.first,
+           let compositionAudioTrack = composition.addMutableTrack(
+               withMediaType: .audio,
+               preferredTrackID: kCMPersistentTrackID_Invalid
+           ) {
+            try compositionAudioTrack.insertTimeRange(timeRange, of: audioTrack, at: .zero)
+            let newDuration = CMTimeMultiplyByFloat64(duration, multiplier: 1.0 / Double(speedMultiplier))
+            compositionAudioTrack.scaleTimeRange(timeRange, toDuration: newDuration)
+        }
+
+        let newDuration = CMTimeMultiplyByFloat64(duration, multiplier: 1.0 / Double(speedMultiplier))
+        compositionVideoTrack.scaleTimeRange(timeRange, toDuration: newDuration)
+
+        let exportURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("speedup-\(UUID().uuidString).mov")
+
+        guard let exportSession = AVAssetExportSession(
+            asset: composition,
+            presetName: AVAssetExportPresetHighestQuality
+        ) else {
+            throw NSError(domain: "Export", code: -2,
+                          userInfo: [NSLocalizedDescriptionKey: "Could not create export session"])
+        }
+
+        // Poll export progress — WITH sleep to avoid spinning the CPU
+        let progressTask = Task {
+            while !Task.isCancelled {
+                await MainActor.run { progress = Double(exportSession.progress) }
+                try? await Task.sleep(for: .milliseconds(200))
+            }
+        }
+
+        try await exportSession.export(to: exportURL, as: .mov)
+        progressTask.cancel()
+        await MainActor.run { progress = 1.0 }
+
+        return exportURL
+    }
+
+    // MARK: - Alert Helper
+
+    func showError(_ message: String) {
+        alertTitle = "Error"
+        alertMessage = message
+        showAlert = true
+    }
+
+    // MARK: - Photos Fetchers
+
+    func fetchPlayerItem(forLocalIdentifier id: String) async -> AVPlayerItem? {
+        await withCheckedContinuation { cont in
+            let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
+            guard let asset = fetch.firstObject else {
+                cont.resume(returning: nil); return
+            }
+            let opts = PHVideoRequestOptions()
+            opts.deliveryMode = .automatic
+            opts.isNetworkAccessAllowed = true
+            opts.progressHandler = { progress, _, _, _ in
+                Task { @MainActor in
+                    self.videoState = .uploading(progress: progress)
+                }
+            }
+            PHImageManager.default().requestPlayerItem(forVideo: asset, options: opts) { item, _ in
+                cont.resume(returning: item)
+            }
+        }
+    }
+
+    func fetchAVAsset(forLocalIdentifier id: String) async -> AVAsset? {
+        await withCheckedContinuation { cont in
+            let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
+            guard let asset = fetch.firstObject else {
+                cont.resume(returning: nil); return
+            }
+            let opts = PHVideoRequestOptions()
+            opts.deliveryMode = .automatic
+            opts.isNetworkAccessAllowed = true
+            PHImageManager.default().requestAVAsset(forVideo: asset, options: opts) { avAsset, _, _ in
+                cont.resume(returning: avAsset)
+            }
+        }
+    }
+
     func fetchThumbnailCGImage(forLocalIdentifier id: String) async -> CGImage? {
-        await withCheckedContinuation { (cont: CheckedContinuation<CGImage?, Never>) in
+        await withCheckedContinuation { cont in
             let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [id], options: nil)
             guard let asset = fetch.firstObject else {
                 cont.resume(returning: nil); return
             }
             let opts = PHImageRequestOptions()
-            opts.deliveryMode = .fastFormat// can change to .opportunistic if want higher quality later
+            opts.deliveryMode = .fastFormat
             opts.isNetworkAccessAllowed = true
             opts.resizeMode = .fast
-            let targetSize = CGSize(width: 300, height: 300) //adjust as needed
-            
             PHImageManager.default().requestImage(
                 for: asset,
-                targetSize: targetSize,
+                targetSize: CGSize(width: 300, height: 300),
                 contentMode: .aspectFill,
-                options: opts) { uiImage, _ in
-                    cont.resume(returning: uiImage?.cgImage)
-                }
-
+                options: opts
+            ) { uiImage, _ in
+                cont.resume(returning: uiImage?.cgImage)
+            }
         }
-        
     }
 
-            
-    // MARK: - Export (from AVAsset, not file URL)
-    
-    func exportResizedVideo
-    (from asset: AVAsset,
-     speedMultiplier: Float)
-    async throws -> URL {
-        //let badURL = URL(fileURLWithPath: "/path/to/invalid/file.m4a")
-        let composition = AVMutableComposition()
-        let tracks = try await asset.loadTracks(withMediaType: .video)
-        
-        guard
-            let videoTrack = tracks.first,
-            let compositionTrack = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)
-        else {//make popup window
-            throw NSError(domain: "Export", code: -1, userInfo: [NSLocalizedDescriptionKey: "Could not create composition track"])
-        }
-        
-        let duration = try await asset.load(.duration)
-        let timeRange = CMTimeRange(start: .zero, duration: duration)
-        try compositionTrack.insertTimeRange(timeRange, of: videoTrack, at: .zero)
-        
-        let newDuration = CMTimeMultiplyByFloat64(duration, multiplier: 1.0 / Double(speedMultiplier))
-        compositionTrack.scaleTimeRange(timeRange, toDuration: newDuration)
-        
-        let exportURL = FileManager.default.temporaryDirectory.appendingPathComponent("resized-\(UUID().uuidString).mov")
-        
-        guard let exportSession = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetHighestQuality) else {
-            throw NSError(domain: "Export", code: -2, userInfo: [NSLocalizedDescriptionKey: "Could not create export session"])
-        }
-        try await exportSession.export(to: exportURL, as: .mov)
-        
-        return exportURL
-    }
-    
-    func chooseVideo() async{
+    func chooseVideo() async {
         isLoadingPicker = true
-        try? await Task.sleep(for: .milliseconds(1000))
-        print("🎬 chooseVideo() called - about to set isPickerPresented = true")
+        try? await Task.sleep(for: .milliseconds(300))
         isPickerPresented = true
-        print("🎬 isPickerPresented is now: \(isPickerPresented)")
         isLoadingPicker = false
     }
-    
 }
 
 #Preview {

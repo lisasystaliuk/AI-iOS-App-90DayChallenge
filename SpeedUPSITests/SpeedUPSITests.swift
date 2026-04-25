@@ -37,34 +37,6 @@ struct SpeedUPSITests {
         #expect(cleanSpeedLabel(4.10) == "4.1")
     }
 
-    // MARK: - Speed presets validation
-
-    @Test func speedPresets_containsExpectedValues() {
-        let view = ContentView()
-        let presets = view.speedPresets
-
-        #expect(presets.count == 12)
-        #expect(presets.first == 0.25)
-        #expect(presets.last == 10.0)
-        #expect(presets.contains(1.0))
-    }
-
-    @Test func speedPresets_areSorted() {
-        let view = ContentView()
-        let presets = view.speedPresets
-
-        for i in 0..<presets.count - 1 {
-            #expect(presets[i] < presets[i + 1], "Presets should be in ascending order")
-        }
-    }
-
-    @Test func speedPresets_allPositive() {
-        let view = ContentView()
-        for preset in view.speedPresets {
-            #expect(preset > 0, "All speed presets must be positive")
-        }
-    }
-
     // MARK: - VideoState enum
 
     @Test func videoState_emptyCaseExists() {
@@ -86,7 +58,7 @@ struct SpeedUPSITests {
     }
 
     @Test func videoState_uploadingCaseExists() {
-        let state = VideoState.uploading
+        let state = VideoState.uploading(progress: nil)
         if case .uploading = state {
             // pass
         } else {
