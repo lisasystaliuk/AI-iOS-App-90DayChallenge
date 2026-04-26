@@ -1,6 +1,3 @@
-# AI-iOS-App-90DayChallenge
-
-My 90-day iOS + AI challenge. I'm giving updates every 2-3 days on my learning journey. By March 29, I will upload what I have to the App Store.
 
 ## About
 
